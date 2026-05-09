@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ECMO Physiology Simulator</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- React and ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        /* Apple-esque Custom Slider Ranges */
+        .apple-slider {
+          -webkit-appearance: none;
+          appearance: none;
+          width: 100%;
+          height: 6px;
+          background: #e5e5ea;
+          border-radius: 6px;
+          outline: none;
+          position: relative;
+          z-index: 1;
+        }
+        
+        .apple-slider::-webkit-slider-runnable-track {
+          width: 100%;
+          height: 6px;
+          border-radius: 6px;
+        }
+
+        .apple-slider::before {
+          content: '';
+          position: absolute;
+          height: 100%;
+          border-radius: 6px;
+          width: var(--val);
+          z-index: -1;
+          pointer-events: none;
+        }
+
+        .red-slider::before { background: #ff3b30; }
+        .blue-slider::before { background: #0071e3; }
+
+        .apple-slider::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          appearance: none;
+          width: 24px;
+          height: 24px;
+          border-radius: 50%;
+          background: #ffffff;
+          box-shadow: 0 2px 6px rgba(0,0,0,0.15), 0 0 0 1px rgba(0,0,0,0.05);
+          cursor: pointer;
+          margin-top: -9px;
+          transition: transform 0.1s;
+        }
+        
+        .apple-slider::-webkit-slider-thumb:active {
+          transform: scale(1.1);
+        }
+
+        /* Animations */
+        @keyframes slideBgRight {
+          from { background-position: 0 0; }
+          to { background-position: 60px 0; }
+        }
+        @keyframes slideBgLeft {
+          from { background-position: 0 0; }
+          to { background-position: -80px 0; }
+        }
+        
+        /* RBCs move Right to Left (105% to -15%) */
+        @keyframes moveRBC {
+          0% { left: 105%; }
+          100% { left: -15%; }
+        }
+        
+        @keyframes colorRBC {
+          0%, 40% { background-color: var(--color-venous); }
+          60%, 100% { background-color: var(--color-arterial); }
+        }
+        
+        @keyframes fillRBC {
+          0%, 40% { opacity: 0; transform: scale(0.5); }
+          60%, 100% { opacity: 1; transform: scale(1); }
+        }
+
+        /* --- ACCURATE COUNTER-CURRENT PARTICLE PATHS --- */
+        
+        /* 1. O2 Delivered: Enters Gas (Left), crosses down, exits Blood (Left) */
+        @keyframes flowParticleO2Delivered {
+          0%   { left: -5%; top: var(--gasY); transform: scale(0.5); opacity: 0; }
+          10%  { opacity: 1; transform: scale(1); }
+          40%  { left: var(--crossX); top: var(--gasY); }
+          50%  { left: var(--crossX); top: var(--bloodY); } /* Cross membrane */
+          90%  { opacity: 1; transform: scale(1); }
+          100% { left: -5%; top: var(--bloodY); transform: scale(0.5); opacity: 0; } 
+        }
+
+        /* 2. O2 Wasted: Enters Gas (Left), stays in Gas, exits Exhaust (Right) */
+        @keyframes flowParticleO2Wasted {
+          0%   { left: -5%; top: var(--gasY); transform: scale(0.5); opacity: 0; }
+          10%  { opacity: 1; transform: scale(1); }
+          90%  { opacity: 1; transform: scale(1); }
+          100% { left: 105%; top: var(--gasY); transform: scale(0.5); opacity: 0; } 
+        }
+
+        /* 3. CO2 Cleared: Enters Blood (Right), crosses up, exits Exhaust (Right) */
+        @keyframes flowParticleCO2Cleared {
+          0%   { left: 105%; top: var(--bloodY); transform: scale(0.5); opacity: 0; }
+          10%  { opacity: 1; transform: scale(1); }
+          40%  { left: var(--crossX); top: var(--bloodY); }
+          50%  { left: var(--crossX); top: var(--gasY); } /* Cross membrane */
+          90%  { opacity: 1; transform: scale(1); }
+          100% { left: 105%; top: var(--gasY); transform: scale(0.5); opacity: 0; } 
+        }
+
+        /* 4. CO2 Retained: Enters Blood (Right), stays in Blood, exits Arterial (Left) */
+        @keyframes flowParticleCO2Retained {
+          0%   { left: 105%; top: var(--bloodY); transform: scale(0.5); opacity: 0; }
+          10%  { opacity: 1; transform: scale(1); }
+          90%  { opacity: 1; transform: scale(1); }
+          100% { left: -5%; top: var(--bloodY); transform: scale(0.5); opacity: 0; } 
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useMemo, useEffect } = React;
+
+        function App() {
+          // Simulator State
+          const [bloodFlow, setBloodFlow] = useState(4.0); // L/min
+          const [sweepFlow, setSweepFlow] = useState(4.0); // L/min
+
+          // --- ACCURATE PHYSIOLOGICAL MATH MODEL ---
+          
+          // Venous Return (from Patient) - Constant for single-pass simulation
+          const pvO2 = 40; 
+          const pvCO2 = 50;
+
+          // The defining factor in an oxygenator is the Ratio of Sweep Gas to Blood Flow
+          const flowRatio = sweepFlow / Math.max(0.1, bloodFlow);
+
+          // ARTERIAL pO2: As sweep flow increases relative to blood flow, it asymptotes toward the 100% O2 sweep pressure (~600+ mmHg)
+          const paO2 = sweepFlow > 0 ? pvO2 + 560 * (1 - Math.exp(-0.8 * flowRatio)) : pvO2;
+
+          // ARTERIAL pCO2: As sweep flow washes the membrane, pCO2 drops dynamically.
+          // A highly efficient membrane can drop pCO2 down to ~15 mmHg.
+          const paCO2 = sweepFlow > 0 ? 15 + (pvCO2 - 15) * Math.exp(-0.5 * flowRatio) : pvCO2;
+
+          // OXYGEN DELIVERY (ml/min)
+          // Simplified content calculation: O2 Content = (1.34 * Hb * Sat) + (0.003 * pO2)
+          // Assume Hb = 15. Saturation interpolates from ~75% at 40mmHg to 100% at >100mmHg.
+          const calcSat = (po2) => po2 >= 100 ? 1.0 : 0.75 + ((po2 - 40) / 60) * 0.25;
+          const cvO2_content = (1.34 * 15 * calcSat(pvO2)) + (0.003 * pvO2); 
+          const caO2_content = (1.34 * 15 * calcSat(paO2)) + (0.003 * paO2);
+          const o2Delivery = Math.max(0, (caO2_content - cvO2_content) * 10 * bloodFlow);
+
+          // CO2 CLEARANCE (ml/min)
+          // Based on the dynamic pCO2 drop across the membrane.
+          // Using a multiplier of 10 to simulate efficient modern hollow fibers.
+          const co2Clearance = Math.max(0, (pvCO2 - paCO2) * 10 * bloodFlow); 
+
+          // Target Percentages for UI Gauges (assuming patient metabolic need is ~250 O2 / 200 CO2)
+          const o2Percent = Math.min(100, Math.round((o2Delivery / 250) * 100));
+          const co2Percent = Math.min(100, Math.round((co2Clearance / 200) * 100));
+
+          // --- EXTRACTION FRACTIONS FOR VISUAL PARTICLES ---
+          // What percentage of incoming Venous CO2 is actually cleared vs retained?
+          // If pCO2 drops from 50 to 35, the extraction fraction is (50-35)/50 = 30%.
+          // This means 30% of visual CO2 particles clear to the exhaust, and 70% stay in the arterial blood!
+          const co2ExtractionFraction = (pvCO2 - paCO2) / pvCO2; 
+          
+          // What percentage of the visual Sweep Gas O2 transfers to blood vs gets wasted?
+          const o2TransferFraction = Math.min(0.9, o2Delivery / 500); 
+
+          // UI Colors
+          const darkVenous = "#8a0000";
+          const calculateArterialColor = (po2) => {
+              if (po2 > 100) return "#ff3b30"; // Bright Red
+              if (po2 > 60) return "#d92b22";  // Medium Red
+              if (po2 > 45) return "#b31b14";  // Darker Red
+              return darkVenous;
+          };
+          const brightArterial = calculateArterialColor(paO2);
+
+          // Generate stable base properties for particles
+          const o2Particles = useMemo(() => Array.from({ length: 24 }).map((_, i) => ({
+            id: `o2-${i}`,
+            delay: -(i * 0.4), 
+            gasY: `${10 + (i % 4) * 8}%`, 
+            bloodY: `${65 + (i % 4) * 6}%`,   
+            crossX: `${20 + (i % 6) * 10}%`, 
+          })), []);
+
+          const co2Particles = useMemo(() => Array.from({ length: 24 }).map((_, i) => ({
+            id: `co2-${i}`,
+            delay: -(i * 0.5),
+            bloodY: `${65 + (i % 4) * 6}%`, 
+            gasY: `${15 + (i % 4) * 6}%`,   
+            crossX: `${80 - (i % 6) * 10}%`, 
+          })), []);
+
+          const rbcParticles = useMemo(() => Array.from({ length: 9 }).map((_, i) => ({
+            id: `rbc-${i}`,
+            delay: -(i * 1.3),
+            top: `${20 + (i % 3) * 20}%`, 
+          })), []);
+
+          // --- Smooth Bezier Graph Generation ---
+          const mapX = (x) => 50 + (x / 100) * 300;
+          const mapY = (y) => 210 - (y / 65) * 180;
+
+          const o2Path = `M ${mapX(0)},${mapY(0)} 
+                          C ${mapX(20)},${mapY(4)} ${mapX(26)},${mapY(12)} ${mapX(40)},${mapY(15)} 
+                          C ${mapX(60)},${mapY(18.5)} ${mapX(80)},${mapY(20)} ${mapX(100)},${mapY(20)}`;
+          const o2Area = `${o2Path} L ${mapX(100)},${mapY(0)} L ${mapX(0)},${mapY(0)} Z`;
+
+          const co2Path = `M ${mapX(0)},${mapY(0)} Q ${mapX(40)},${mapY(52)} ${mapX(100)},${mapY(66)}`;
+          const co2Area = `${co2Path} L ${mapX(100)},${mapY(0)} L ${mapX(0)},${mapY(0)} Z`;
+
+          useEffect(() => {
+              if (window.lucide) {
+                  window.lucide.createIcons();
+              }
+          }); 
+
+          return (
+            <div className="min-h-screen bg-[#fbfbfd] text-[#1d1d1f] antialiased selection:bg-[#0071e3] selection:text-white pb-24" style={{ fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif' }}>
+              
+              <div className="max-w-6xl mx-auto pt-16 pb-12 px-6">
+                <h1 className="text-[40px] md:text-[56px] leading-tight font-semibold tracking-tighter text-[#1d1d1f]">
+                  ECMO Physiology. <br/>
+                  <span className="text-[#86868b]">Counter-Current Gas Exchange.</span>
+                </h1>
+              </div>
+
+              <div className="max-w-6xl mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-8">
+                
+                {/* --- LEFT COLUMN --- */}
+                <div className="lg:col-span-4 space-y-6">
+                  <div className="bg-white rounded-[32px] p-8 shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-[#f5f5f7]">
+                    <h2 className="text-xl font-semibold tracking-tight mb-8">Control Parameters</h2>
+                    
+                    <div className="space-y-8">
+                      <div className="group">
+                        <div className="flex justify-between items-baseline mb-3">
+                          <label className="font-medium text-[#1d1d1f] tracking-tight">Blood Flow <span className="text-[#86868b] font-normal">(Q<sub>B</sub>)</span></label>
+                          <span className="text-2xl font-semibold text-[#ff3b30] tracking-tighter">{bloodFlow.toFixed(1)} <span className="text-sm font-medium text-[#86868b]">L/min</span></span>
+                        </div>
+                        <input 
+                          type="range" min="0.5" max="7.0" step="0.1" value={bloodFlow}
+                          onChange={(e) => setBloodFlow(parseFloat(e.target.value))}
+                          className="apple-slider red-slider"
+                          style={{'--val': `${((bloodFlow - 0.5) / 6.5) * 100}%`}}
+                        />
+                        <div className="flex justify-between text-[11px] font-medium text-[#86868b] mt-2 uppercase tracking-wider">
+                          <span>ECCO2R (0.5)</span>
+                          <span>Full ECMO (7.0)</span>
+                        </div>
+                      </div>
+
+                      <hr className="border-[#f5f5f7]"/>
+
+                      <div className="group">
+                        <div className="flex justify-between items-baseline mb-3">
+                          <label className="font-medium text-[#1d1d1f] tracking-tight">Sweep Gas <span className="text-[#86868b] font-normal">(Q<sub>S</sub>)</span></label>
+                          <span className="text-2xl font-semibold text-[#0071e3] tracking-tighter">{sweepFlow.toFixed(1)} <span className="text-sm font-medium text-[#86868b]">L/min</span></span>
+                        </div>
+                        <input 
+                          type="range" min="0.0" max="10.0" step="0.1" value={sweepFlow}
+                          onChange={(e) => setSweepFlow(parseFloat(e.target.value))}
+                          className="apple-slider blue-slider"
+                          style={{'--val': `${(sweepFlow / 10.0) * 100}%`}}
+                        />
+                        <div className="flex justify-between text-[11px] font-medium text-[#86868b] mt-2 uppercase tracking-wider">
+                          <span>Off (0.0)</span>
+                          <span>Max Washout (10.0)</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-[32px] p-8 shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-[#f5f5f7] grid grid-cols-2 gap-6">
+                    <div>
+                      <p className="text-[13px] font-semibold text-[#86868b] tracking-wide uppercase mb-1">O₂ Delivery</p>
+                      <div className="flex items-end gap-1 mb-3">
+                        <span className="text-3xl font-semibold tracking-tighter text-[#1d1d1f]">{Math.round(o2Delivery)}</span>
+                        <span className="text-sm font-medium text-[#86868b] mb-1">ml/min</span>
+                      </div>
+                      <div className="w-full bg-[#f5f5f7] rounded-full h-1.5 overflow-hidden">
+                        <div className="bg-[#0071e3] h-full rounded-full transition-all duration-700 ease-out" style={{ width: `${o2Percent}%` }}></div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-[13px] font-semibold text-[#86868b] tracking-wide uppercase mb-1">CO₂ Clearance</p>
+                      <div className="flex items-end gap-1 mb-3">
+                        <span className="text-3xl font-semibold tracking-tighter text-[#1d1d1f]">{Math.round(co2Clearance)}</span>
+                        <span className="text-sm font-medium text-[#86868b] mb-1">ml/min</span>
+                      </div>
+                      <div className="w-full bg-[#f5f5f7] rounded-full h-1.5 overflow-hidden">
+                        <div className="bg-[#86868b] h-full rounded-full transition-all duration-700 ease-out" style={{ width: `${co2Percent}%` }}></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* --- RIGHT COLUMN --- */}
+                <div className="lg:col-span-8 space-y-6">
+                  
+                  {/* --- MEMBRANE VISUALIZER --- */}
+                  <div className="bg-[#1c1c1e] rounded-[32px] overflow-hidden shadow-[0_20px_40px_rgba(0,0,0,0.15)] relative h-[420px] flex flex-col justify-center items-center border border-[#333336]">
+                    
+                    {/* Legend Badge */}
+                    <div className="absolute top-6 left-1/2 -translate-x-1/2 flex gap-4 text-[10px] font-bold tracking-widest uppercase text-white/80 z-50 bg-black/50 px-4 py-2 rounded-full border border-white/10 backdrop-blur-md shadow-lg">
+                      <span>Counter-Current Exchange</span>
+                    </div>
+
+                    {/* Gas Phase (Top) */}
+                    <div className="w-full h-1/2 relative z-10 flex items-start justify-between px-6 pt-16">
+                      
+                      {/* Sweep Gas IN (LEFT) */}
+                      <div className="flex flex-col gap-2 z-40 items-start">
+                        <div className="text-[#32ade6] text-xs font-bold tracking-wide flex items-center gap-2 bg-black/60 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 shadow-lg">
+                          Sweep Gas IN <i data-lucide="arrow-right" className="w-4 h-4"></i>
+                        </div>
+                      </div>
+                      
+                      {/* Sweep BG Animation (Moves Right) */}
+                      <div className="absolute inset-0 overflow-hidden opacity-20 pointer-events-none">
+                        <div 
+                          className="h-full w-full bg-[repeating-linear-gradient(90deg,transparent,transparent_40px,rgba(50,173,230,0.3)_40px,rgba(50,173,230,0.3)_80px)]"
+                          style={{ 
+                            animationName: 'slideBgRight',
+                            animationDuration: `${Math.max(0.5, 12 - sweepFlow * 1.2)}s`,
+                            animationTimingFunction: 'linear',
+                            animationIterationCount: 'infinite',
+                            display: sweepFlow > 0 ? 'block' : 'none' 
+                          }}
+                        />
+                      </div>
+
+                      {/* Sweep Exhaust (RIGHT) */}
+                      <div className="flex flex-col gap-2 z-40 items-end">
+                        <div className="text-white/80 text-xs font-bold tracking-wide flex items-center gap-2 bg-black/60 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 shadow-lg">
+                          Exhaust Gas OUT <i data-lucide="arrow-right" className="w-4 h-4"></i>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Hollow Fiber Membrane Divider */}
+                    <div className="w-full h-[3px] bg-gradient-to-r from-white/10 via-white/40 to-white/10 relative z-30 flex justify-center shadow-[0_0_20px_rgba(255,255,255,0.2)]">
+                      <span className="absolute -top-[9px] bg-[#2c2c2e] text-white/70 text-[9px] font-bold tracking-widest uppercase px-3 py-0.5 rounded-full border border-white/20">
+                          Hollow Fiber Membrane
+                      </span>
+                    </div>
+
+                    {/* Blood Phase (Bottom) */}
+                    <div className="w-full h-1/2 relative z-10 flex items-end justify-between px-6 pb-8 transition-colors duration-1000" style={{ background: `linear-gradient(90deg, ${brightArterial}, ${darkVenous})` }}>
+                      
+                      {/* Blood Background Flow (Moves Left) */}
+                      <div className="absolute inset-0 overflow-hidden opacity-40 pointer-events-none mix-blend-overlay">
+                        <div 
+                          className="h-full w-full bg-[repeating-linear-gradient(-90deg,transparent,transparent_60px,rgba(0,0,0,0.5)_60px,rgba(0,0,0,0.5)_120px)]"
+                          style={{ 
+                            animationName: 'slideBgLeft',
+                            animationDuration: `${Math.max(0.5, 10 - bloodFlow * 1.2)}s`,
+                            animationTimingFunction: 'linear',
+                            animationIterationCount: 'infinite',
+                            display: bloodFlow > 0 ? 'block' : 'none' 
+                          }}
+                        />
+                      </div>
+
+                       {/* Red Blood Cells (Move Right to Left) */}
+                       <div className="absolute inset-0 z-15 pointer-events-none overflow-hidden">
+                          {rbcParticles.map(p => (
+                            <div key={p.id} className="absolute w-10 h-10 rounded-full shadow-[inset_0_0_15px_rgba(0,0,0,0.6)] flex items-center justify-center transition-colors duration-1000 border border-white/5"
+                              style={{
+                                top: p.top,
+                                '--color-venous': darkVenous,
+                                '--color-arterial': brightArterial,
+                                backgroundColor: sweepFlow > 0 ? 'transparent' : darkVenous,
+                                animationName: sweepFlow > 0 ? 'moveRBC, colorRBC' : 'moveRBC',
+                                animationDuration: sweepFlow > 0 
+                                  ? `${Math.max(1.5, 12 - bloodFlow * 1.5)}s, ${Math.max(1.5, 12 - bloodFlow * 1.5)}s` 
+                                  : `${Math.max(1.5, 12 - bloodFlow * 1.5)}s`,
+                                animationTimingFunction: 'linear',
+                                animationIterationCount: 'infinite',
+                                animationDelay: `${p.delay}s, ${p.delay}s`,
+                                display: bloodFlow > 0 ? 'flex' : 'none'
+                              }}>
+                                {/* O2 loading into RBC visualization */}
+                                <div className="flex flex-wrap justify-center gap-0.5 w-4 h-4"
+                                  style={{
+                                    animationName: sweepFlow > 0 ? 'fillRBC' : 'none',
+                                    animationDuration: `${Math.max(1.5, 12 - bloodFlow * 1.5)}s`,
+                                    animationTimingFunction: 'linear',
+                                    animationIterationCount: 'infinite',
+                                    animationDelay: `${p.delay}s`,
+                                    opacity: 0 
+                                  }}>
+                                    <div className="w-1.5 h-1.5 rounded-full bg-[#32ade6] shadow-[0_0_5px_#32ade6]"></div>
+                                    <div className="w-1.5 h-1.5 rounded-full bg-[#32ade6] shadow-[0_0_5px_#32ade6]"></div>
+                                    <div className="w-1.5 h-1.5 rounded-full bg-[#32ade6] shadow-[0_0_5px_#32ade6]"></div>
+                                </div>
+                            </div>
+                          ))}
+                        </div>
+
+                      {/* Arterial Return (LEFT side) */}
+                      <div className="flex flex-col gap-2 z-40 items-start">
+                        <div className="text-white text-xs font-bold tracking-wide flex items-center gap-2 bg-black/60 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 shadow-lg">
+                          <i data-lucide="arrow-left" className="w-4 h-4 text-[#ff3b30]"></i> Arterial OUT (To Patient)
+                        </div>
+                        <div className="text-[11px] text-white/90 font-mono bg-black/50 px-3 py-1.5 rounded-lg border border-white/5 transition-all duration-500 shadow-md">
+                          pO₂: <span className={`font-bold text-lg ${paO2 > 100 ? 'text-[#32ade6]' : 'text-white'}`}>{paO2.toFixed(1)}</span> | 
+                          pCO₂: <span className={`font-bold text-lg ${paCO2 <= 40 ? 'text-green-400' : 'text-orange-400'}`}>{paCO2.toFixed(1)}</span>
+                        </div>
+                      </div>
+
+                      {/* Venous Drain (RIGHT side) */}
+                      <div className="flex flex-col gap-2 z-40 items-end">
+                        <div className="text-white/80 text-xs font-bold tracking-wide flex items-center gap-2 bg-black/60 backdrop-blur-md px-4 py-2 rounded-xl border border-white/10 shadow-lg">
+                          <i data-lucide="arrow-left" className="w-4 h-4 text-[#8a0000]"></i> Venous IN (From Patient)
+                        </div>
+                        <div className="text-[11px] text-white/60 font-mono bg-black/50 px-3 py-1.5 rounded-lg border border-white/5">
+                          pO₂: <span className="font-bold">40.0</span> | pCO₂: <span className="font-bold text-orange-400">50.0</span>
+                        </div>
+                      </div>
+
+                    </div>
+
+                    {/* --- ACCURATE COUNTER CURRENT PARTICLES OVERLAY --- */}
+                    <div className="absolute inset-0 z-20 pointer-events-none">
+                      
+                      {/* Oxygen Particles (Blue) */}
+                      {o2Particles.map((p, index) => {
+                        const threshold = index / o2Particles.length;
+                        // Determine if this specific particle crosses the membrane based on transfer fraction
+                        const isDelivered = o2TransferFraction > threshold && sweepFlow > 0 && bloodFlow > 0;
+                        const animName = isDelivered ? 'flowParticleO2Delivered' : 'flowParticleO2Wasted';
+                        
+                        return (
+                          <div key={p.id} className={`absolute w-2 h-2 bg-[#32ade6] rounded-full shadow-[0_0_10px_#32ade6] ${isDelivered ? 'opacity-100' : 'opacity-40'}`}
+                            style={{
+                              '--gasY': p.gasY, '--bloodY': p.bloodY, '--crossX': p.crossX,
+                              animationName: animName,
+                              animationDuration: isDelivered ? `${Math.max(1.5, 12 - bloodFlow * 1.5)}s` : `${Math.max(0.5, 12 - sweepFlow * 1.2)}s`,
+                              animationTimingFunction: 'linear',
+                              animationIterationCount: 'infinite',
+                              animationDelay: `${p.delay}s`,
+                              opacity: sweepFlow > 0 ? 1 : 0, 
+                            }} />
+                        );
+                      })}
+
+                      {/* Carbon Dioxide Particles (Gray) */}
+                      {co2Particles.map((p, index) => {
+                        const threshold = index / co2Particles.length; 
+                        
+                        // CRITICAL LOGIC: Does this particle clear or stay in the blood?
+                        // If extraction fraction is 30%, only 30% of particles will run the "Cleared" animation to the exhaust.
+                        // The remaining 70% will run the "Retained" animation and exit Arterial OUT!
+                        const isCleared = co2ExtractionFraction > threshold && sweepFlow > 0 && bloodFlow > 0;
+                        const animName = isCleared ? 'flowParticleCO2Cleared' : 'flowParticleCO2Retained';
+                        
+                        return (
+                          <div key={p.id} className="absolute w-2.5 h-2.5 bg-[#aeaeb2] rounded-full shadow-[0_0_8px_rgba(174,174,178,0.8)] border border-[#c7c7cc] flex items-center justify-center"
+                            style={{
+                              '--bloodY': p.bloodY, '--gasY': p.gasY, '--crossX': p.crossX,
+                              animationName: animName,
+                              animationDuration: isCleared ? `${Math.max(1.5, 12 - sweepFlow * 1.5)}s` : `${Math.max(1.5, 12 - bloodFlow * 1.5)}s`,
+                              animationTimingFunction: 'linear',
+                              animationIterationCount: 'infinite',
+                              animationDelay: `${p.delay}s`,
+                              opacity: bloodFlow > 0 ? 1 : 0, 
+                            }}>
+                              <div className="w-1 h-1 bg-gray-600 rounded-full"></div>
+                            </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* --- EXPLANATION SECTION --- */}
+                  <div className="bg-white rounded-[32px] p-8 shadow-[0_8px_30px_rgb(0,0,0,0.04)] border border-[#f5f5f7]">
+                    <div className="mb-6">
+                      <h3 className="text-xl font-semibold tracking-tight text-[#1d1d1f] mb-1">Why do we still see CO₂ in the Arterial return?</h3>
+                      <p className="text-[13px] font-medium text-[#86868b]">Understanding "Extraction Fraction" and the limits of the membrane.</p>
+                    </div>
+
+                    <div className="flex flex-col md:flex-row gap-8">
+                      <div className="flex-1 space-y-4">
+                        <div className="p-4 bg-[#f5f5f7] rounded-2xl">
+                          <h4 className="font-semibold text-sm mb-2 text-[#1d1d1f]">1. The Physiologic Reality</h4>
+                          <p className="text-[13px] text-[#86868b] leading-relaxed">
+                            A healthy human artery contains plenty of CO₂ (pCO₂ ~40 mmHg). It is impossible (and dangerous) to remove 100% of the CO₂ from the blood. If venous blood enters the device at 50 mmHg and exits at 35 mmHg, <strong>the device has successfully cleared the toxic excess, but the majority of the original CO₂ safely remains in the blood returning to the patient.</strong>
+                          </p>
+                        </div>
+                        <div className="p-4 bg-[#f5f5f7] rounded-2xl border-l-4 border-[#0071e3]">
+                          <h4 className="font-semibold text-sm mb-2 text-[#1d1d1f]">2. The "Washout" Mechanism</h4>
+                          <p className="text-[13px] text-[#86868b] leading-relaxed">
+                            For that targeted extraction to occur, the gas phase must be constantly flushed. <strong>If sweep gas is low, CO₂ builds up in the device</strong>, stopping the gradient, resulting in a high, unhealthy Arterial pCO₂. 
+                            <br/><br/>
+                            <strong>Increasing the sweep gas literally "washes out" the membrane</strong>, maximizing that highly efficient extraction and driving the returning blood's pCO₂ down to normal levels.
+                          </p>
+                        </div>
+                      </div>
+                      
+                      <div className="flex-1">
+                        <div className="relative w-full h-full min-h-[200px] select-none border border-[#e5e5ea] rounded-2xl overflow-hidden p-4 bg-white flex flex-col justify-center">
+                            <h4 className="font-semibold text-sm mb-4 text-[#1d1d1f] text-center">Dissociation Curve Refresher</h4>
+                            <svg width="100%" height="140" viewBox="0 0 400 240" className="overflow-visible font-sans">
+                              <defs>
+                                <linearGradient id="o2Gradient" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#0071e3" stopOpacity="0.15" /><stop offset="100%" stopColor="#0071e3" stopOpacity="0" /></linearGradient>
+                                <linearGradient id="co2Gradient" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#86868b" stopOpacity="0.15" /><stop offset="100%" stopColor="#86868b" stopOpacity="0" /></linearGradient>
+                              </defs>
+                              <line x1="50" y1="210" x2="350" y2="210" stroke="#d2d2d7" strokeWidth="1.5" strokeLinecap="round" />
+                              <line x1="50" y1="30" x2="50" y2="210" stroke="#d2d2d7" strokeWidth="1.5" strokeLinecap="round" />
+                              <text x="200" y="240" fontSize="10" fontWeight="600" textAnchor="middle" fill="#86868b" style={{ letterSpacing: '0.05em', textTransform: 'uppercase' }}>Partial Pressure (mmHg)</text>
+                              
+                              <path d={co2Area} fill="url(#co2Gradient)" />
+                              <path d={co2Path} fill="none" stroke="#86868b" strokeWidth="3" strokeLinecap="round" />
+                              <text x={mapX(70)} y={mapY(58)} fontSize="12" fontWeight="bold" fill="#86868b">CO₂</text>
+
+                              <path d={o2Area} fill="url(#o2Gradient)" />
+                              <path d={o2Path} fill="none" stroke="#0071e3" strokeWidth="3" strokeLinecap="round" />
+                              <text x={mapX(90)} y={mapY(18) + 15} fontSize="12" fontWeight="bold" fill="#0071e3">O₂</text>
+                            </svg>
+                            <p className="text-[11px] text-[#86868b] leading-relaxed text-center mt-4">Because CO₂ is highly soluble and its curve is steep/linear, a large volume of CO₂ can be stripped from a very small volume of blood, simply by increasing Sweep (ventilation).</p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
